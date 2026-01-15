@@ -1,0 +1,27 @@
+# data & weights (keep out of git)
+data/
+weights/
+*.npy
+*.npz
+*.pth
+*.ckpt
+*.pt
+
+# outputs
+outputs/
+checkpoints/
+logs/
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+
+# editors
+.DS_Store
+.idea/
+.vscode/
