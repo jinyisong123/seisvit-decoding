@@ -3,7 +3,7 @@ from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from torch.cuda.amp import autocast, GradScaler
-from torchvision import transforms
+from preprocessing import PARIHAKA_RANGE, AmplitudeTransform
 from tqdm import tqdm
 from torch.optim.lr_scheduler import LambdaLR
 import os
@@ -12,7 +12,9 @@ import numpy as np
 from pathlib import Path
 import albumentations as A
 from dataset_parihaka import PredefinedSliceDataset
-from Function import (set_global_seed, seed_worker, build_FPN_model, build_baseline_model,
+from training_cli import train_args, run_settings
+from training_state import resume_training, save_training
+from Function import (build_flat_sum_p8_model, set_global_seed, seed_worker, build_FPN_model, build_baseline_model,
                       build_naive_model, build_aspp_model, build_segformer_model, build_mla_model,
                       read_mix_weights, warmup_cosine_lambda, schedule_phase3, downsample_labels_for_aux, build_losses,
                       )
@@ -38,8 +40,8 @@ LR_LORA = LR_DEC  # LoRA
 WD_ENC = 0.05
 WD_DEC = 0.01
 # --- 解码器模式：'naive' / 'baseline_fpn' / 'SDP' / 'aspp' / 'segformer' / 'mla'
-DECODER_MODE = "baseline_fpn"
-LINEAR_PROBE = True         # 线性探针总开关（冻结 encoder 只训 1×1 头, 只在naive时生效）
+DECODER_MODE = "SDP"
+LINEAR_PROBE = False         # 线性探针总开关（冻结 encoder 只训 1×1 头, 只在naive时生效）
 USE_P16_ONLY_MAIN = False  # 是否做“只用 P16 主头”的消融
 # --- FPN区有关参数 ---
 # ========= Phase-1：对f23使用AUX头确保深层引导=========
@@ -61,8 +63,8 @@ MODEL_NAME = "dinov3_vitl16"
 # DINOv3卫星预训练权重
 ROOT = Path(__file__).resolve().parents[0]
 WEIGHTS_PATH   = ROOT / "weight" / "dinov3_vitl16_pretrain_sat493m-eadcf0ff.pth"
-IMAGE_NPZ_PATH = ROOT / "data" / "parihaka" / "data_train.npz"
-LABEL_NPZ_PATH = ROOT / "data" / "parihaka" / "labels_train.npz"
+IMAGE_NPZ_PATH = ROOT / "data" / "parihaka" / "parihaka_data_train.npz"
+LABEL_NPZ_PATH = ROOT / "data" / "parihaka" / "parihaka_labels_train.npz"
 SPLIT_NPZ_PATH = ROOT / "splits" / "parihaka" / "splits_current_run.npz"
 CHECKPOINT_DIR = ROOT / "checkpoints"
 LOG_DIR        = ROOT / "logs"
@@ -181,75 +183,18 @@ def prepare_gold_standard_dataloaders(
         seed = SEED
 
 ) :
-    print("\n--- 正在执行数据划分策略 (一次性生成四份数据集)... ---")
-    print(f"    块大小: {block_size}, ID Pool划分比例 (Train/Val/Test): 70%:15%:15%")
-
-    # 1. 加载数据
-    image_volume = np.load(image_npz_path)[image_key]
-    label_volume = np.load(label_npz_path)[label_key]
-    shape = image_volume.shape
-    print(f"    数据加载成功，数据体尺寸 (Z, X, Y): {shape}")
-    # ---- 新增：若提供 split 文件，直接复用其中的四个 slice_map ----
-    if split_npz_path is not None and os.path.exists(split_npz_path):
-        d = np.load(split_npz_path, allow_pickle=True)
-        train_slice_map = list(d["train"])
-        val_slice_map   = list(d["val"])
-        id_test_slice_map = list(d["id_test"])
-        ood_test_slice_map = list(d["ood_test"])
-        print(f"[SPLIT] 已从 {split_npz_path} 载入固定划分，跳过随机划分。")
-    ### 如果没有split 文件则启用下面的分割数据集代码
-    # # 初始化“分布外测试集”的切片清单
-    # ood_test_slice_map = []
-    # # 初始化用于收集“分布内数据池”所有数据块的列表
-    # all_id_blocks = []
-    #
-    # orientation_map = {'X': (1, shape[1]), 'Y': (2, shape[2])}
-    #
-    # for orientation in orientations_to_include:
-    #     if orientation in orientation_map:
-    #         axis_idx, axis_len = orientation_map[orientation]
-    #         print(f"\n    正在处理 {orientation} 轴...")
-    #
-    #         # --- 步骤A: 划分出独立的“分布外”测试集 (后15%) ---
-    #         ood_split_point = int(axis_len * 0.85)
-    #         all_slices_in_orientation = [(orientation, i) for i in range(axis_len)]
-    #
-    #         # 将后15%的切片直接加入OOD测试集
-    #         ood_test_slice_map.extend(all_slices_in_orientation[ood_split_point:])
-    #         print(f"      -> 分布外测试集已分配 {len(all_slices_in_orientation[ood_split_point:])} 个切片。")
-    #
-    #         # --- 步骤B: 在前85%的“分布内数据池”中创建数据块 ---
-    #         id_pool = all_slices_in_orientation[:ood_split_point]
-    #
-    #         for i in range(0, len(id_pool), block_size):
-    #             block = id_pool[i: i + block_size]
-    #             if len(block) == block_size:
-    #                 all_id_blocks.append(block)
-    #         print(f"      -> 从分布内数据池创建了 {len(range(0, len(id_pool), block_size))} 个数据块。")
-    #
-    # # --- 步骤C: 对“分布内数据池”的所有数据块进行全局随机划分 ---
-    # print("\n    对所有分布内数据块进行全局随机打乱与分配...")
-    # random.shuffle(all_id_blocks)
-    # total_blocks = len(all_id_blocks)
-    # #train_percentage = 0.7时就是正常情况下的实验，想要缩小训练集就可以缩小这个参数
-    # train_end_idx = int(total_blocks * train_percentage)
-    # val_end_idx = train_end_idx + int(total_blocks * 0.15)
-    #
-    # # 按70%:15%:15%的比例分配数据块
-    # train_blocks = all_id_blocks[:train_end_idx]
-    # val_blocks = all_id_blocks[train_end_idx:val_end_idx]
-    # id_test_blocks = all_id_blocks[val_end_idx:]
-    #
-    # # 展开数据块，生成最终的切片清单
-    # train_slice_map = [s for block in train_blocks for s in block]
-    # val_slice_map = [s for block in val_blocks for s in block]
-    # id_test_slice_map = [s for block in id_test_blocks for s in block]
-
-    print(f"\n   最终数据集划分完毕:")
-    print(f"   分布内训练集样本数: {len(train_slice_map)}")
-    print(f"   分布内验证集样本数: {len(val_slice_map)}")
-    print(f"   分布内测试集样本数: {len(id_test_slice_map)}")
-    print(f"   分布外测试集样本数: {len(ood_test_slice_map)}")
+    if split_npz_path is None or not Path(split_npz_path).is_file():
+        raise FileNotFoundError(f"Parihaka fixed split file not found: {split_npz_path}")
+    with np.load(split_npz_path, allow_pickle=True) as fixed:
+        train_slice_map, val_slice_map, id_test_slice_map, ood_test_slice_map = (
+            list(fixed[key]) for key in ("train", "val", "id_test", "ood_test")
+        )
+    with np.load(image_npz_path) as f:
+        image_volume = f[image_key]
+    with np.load(label_npz_path) as f:
+        label_volume = f[label_key]
+    if image_volume.shape != label_volume.shape or image_volume.ndim != 3:
+        raise ValueError("Parihaka needs matching 3-D image and label volumes")
 
     train_album_transform = A.Compose([
         A.HorizontalFlip(p=0.5),
@@ -258,16 +203,7 @@ def prepare_gold_standard_dataloaders(
     val_test_album_transform = A.Compose([
     ])
 
-    TRAIN_MIN = -5195.5
-    TRAIN_MAX = 5137.2
-    min_max_scaler = transforms.Lambda(
-        lambda x: 2 * (x - TRAIN_MIN) / (TRAIN_MAX - TRAIN_MIN + 1e-8) - 1
-    )
-    common_torch_transform = transforms.Compose([
-        transforms.ToTensor(),
-        min_max_scaler,
-        transforms.Lambda(lambda x: x.repeat(3, 1, 1)),
-    ])
+    common_torch_transform = AmplitudeTransform(*PARIHAKA_RANGE)
 
     # --- 创建 Dataset 和 DataLoader 实例 ---
     train_dataset = PredefinedSliceDataset(image_volume, label_volume, train_slice_map,
@@ -303,57 +239,41 @@ def prepare_gold_standard_dataloaders(
                                  worker_init_fn=seed_worker,)
     print("\n所有四个数据加载器准备完毕！")
     # 在“原始 GT + 固定 train 切片”上离线统计一次类别权重在计算CE和Dice损失时使用
-    fixed_stats_dir.mkdir(parents=True, exist_ok=True)
-    alpha_path = fixed_stats_dir / f"class_weights_alpha_{Path(split_npz_path).stem}.npy"
-    counts_path = fixed_stats_dir / f"class_counts_train_{Path(split_npz_path).stem}.npy"
-    meta_path = fixed_stats_dir / f"class_weights_meta_{Path(split_npz_path).stem}.json"
+    counts = np.zeros(num_classes_for_dataset, dtype=np.int64)
+    Z, X, Y = label_volume.shape
+    for axis, idx in train_slice_map:
+        i = int(idx)
+        if axis == 'X' and 0 <= i < X:
+            mask = label_volume[:, i, :]
+        elif axis == 'Y' and 0 <= i < Y:
+            mask = label_volume[:, :, i]
+        else:
+            continue
+        if is_1_indexed_label:
+            mask = mask.astype(np.int64) - 1
+        else:
+            mask = mask.astype(np.int64)
+        valid = (mask >= 0) & (mask < num_classes_for_dataset)
+        if np.any(valid):
+            counts += np.bincount(mask[valid].ravel(), minlength=num_classes_for_dataset)
 
-    if alpha_path.exists():
-        alpha_np = np.load(alpha_path)
-        print(f"[weights] 载入固定 α: {alpha_path}")
-        return train_loader, val_loader, id_test_loader, ood_test_loader, alpha_np
-    else:
-        print("[weights] 未找到固定 α，开始离线统计（仅原始 GT，不经 DataLoader/不做增广）...")
-        counts = np.zeros(num_classes_for_dataset, dtype=np.int64)
-        Z, X, Y = label_volume.shape
-        for axis, idx in train_slice_map:
-            i = int(idx)
-            if axis == 'X' and 0 <= i < X:
-                mask = label_volume[:, i, :]
-            elif axis == 'Y' and 0 <= i < Y:
-                mask = label_volume[:, :, i]
-            else:
-                continue
-            if is_1_indexed_label:
-                mask = mask.astype(np.int64) - 1
-            else:
-                mask = mask.astype(np.int64)
-            valid = (mask >= 0) & (mask < num_classes_for_dataset)
-            if np.any(valid):
-                counts += np.bincount(mask[valid].ravel(), minlength=num_classes_for_dataset)
+    # 由计数得到 α（均值=1 的归一化）
+    total = int(counts.sum())
+    freq = counts / max(total, 1)
+    inv = 1.0 / (freq + 1e-3)
+    alpha_np = (inv / inv.mean()).astype(np.float32)
 
-        # 由计数得到 α（均值=1 的归一化）
-        total = int(counts.sum())
-        freq = counts / max(total, 1)
-        inv = 1.0 / (freq + 1e-3)
-        alpha_np = (inv / inv.mean()).astype(np.float32)
-
-        np.save(counts_path, counts)
-        np.save(alpha_path, alpha_np)
-        meta = {
-            "split": str(split_npz_path),
-            "num_classes": int(num_classes_for_dataset),
-            "is_1_indexed": bool(is_1_indexed_label),
-            "total_pixels": int(counts.sum()),
-            "counts": counts.tolist(),
-            "alpha": alpha_np.tolist(),
-            "alpha_norm": "mean1",
-            "note": "仅用原始 GT + 固定 train 切片；不经 DataLoader/不做任何增广或裁剪"
-        }
-        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"[weights] 固定 α 已写出: {alpha_path}")
-        return train_loader, val_loader, id_test_loader, ood_test_loader, alpha_np
-
+    if fixed_stats_dir is not None:
+        fixed_stats_dir = Path(fixed_stats_dir)
+        fixed_stats_dir.mkdir(parents=True, exist_ok=True)
+        stem = Path(split_npz_path).stem
+        np.save(fixed_stats_dir / f"class_counts_train_{stem}.npy", counts)
+        np.save(fixed_stats_dir / f"class_weights_alpha_{stem}.npy", alpha_np)
+        meta = dict(split=str(split_npz_path), num_classes=num_classes_for_dataset,
+                    is_1_indexed=is_1_indexed_label, total_pixels=int(total),
+                    counts=counts.tolist(), alpha=alpha_np.tolist(), alpha_norm="mean1")
+        (fixed_stats_dir / f"class_weights_meta_{stem}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return train_loader, val_loader, id_test_loader, ood_test_loader, alpha_np
 
 # ==============================================================================
 # 3. 主训练函数
@@ -390,7 +310,7 @@ def main(seed: int = SEED):
         num_classes_for_dataset=NUM_CLASSES,
         split_npz_path=SPLIT_NPZ_PATH,
         is_1_indexed_label=True,  # ★ 与 Dataset 保持一致
-        fixed_stats_dir=Path("fixed_stats"),
+        fixed_stats_dir=ckpt_dir_seed / "class_stats",
         seed=seed,
     )
 
@@ -403,22 +323,7 @@ def main(seed: int = SEED):
     if DECODER_MODE == "naive":
         print("[MODEL] 使用 Naive Head：DINOv3 + 1×1 Conv.")
         model = build_naive_model(NUM_CLASSES, MODEL_NAME, WEIGHTS_PATH).to(DEVICE)
-        # ===== Linear Probe：冻结 encoder，仅训 1×1 头 =====
-        if LINEAR_PROBE:
-            # 优先用模型方法
-            if hasattr(model, "set_freeze_encoder"):
-                model.set_freeze_encoder(True)
-            else:
-                # 兼容：直接按前缀冻结
-                for n, p in model.named_parameters():
-                    if n.startswith(("encoder.", "backbone.", "base.")):
-                        p.requires_grad = False
-                if hasattr(model, "encoder"):
-                    model.encoder.eval()
-            # 检查
-            frozen = sum(p.numel() for n, p in model.named_parameters() if not p.requires_grad)
-            trainable = sum(p.numel() for n, p in model.named_parameters() if p.requires_grad)
-            print(f"[LinearProbe] frozen={frozen:,} | trainable={trainable:,} (should ~ only 1x1 head)")
+        model.set_freeze_encoder(LINEAR_PROBE)
     elif DECODER_MODE == "baseline_fpn":
         print("[MODEL] 使用朴素 FPN 解码器 (SETR-MLA 风格变体).")
         model = build_baseline_model(NUM_CLASSES, MODEL_NAME, WEIGHTS_PATH).to(DEVICE)
@@ -446,6 +351,8 @@ def main(seed: int = SEED):
         print("[MODEL] 使用 ASPP 头（H/16，多空洞率 + 图像级池化）.")
         model = build_aspp_model(NUM_CLASSES, MODEL_NAME, WEIGHTS_PATH, out_ch=256, aspp_rates=(1, 6, 12, 18)).to(
             DEVICE)
+    elif DECODER_MODE == "sum_p8":
+        model = build_flat_sum_p8_model(NUM_CLASSES, MODEL_NAME, WEIGHTS_PATH).to(DEVICE)
     else:
         raise ValueError(f"Unknown DECODER_MODE = {DECODER_MODE}")
 
@@ -472,31 +379,15 @@ def main(seed: int = SEED):
     writer = SummaryWriter(log_dir=log_dir_seed)
     # 初始化 GradScaler
     scaler = GradScaler()
-    start_epoch = 0
-    best_val_miou = 0.0
-    patience_counter = 0
-    # 恢复checkpoint的逻辑
-    if RESUME_CHECKPOINT_PATH and os.path.exists(RESUME_CHECKPOINT_PATH):
-        print(f"\n--- 正在从断点恢复训练: {RESUME_CHECKPOINT_PATH} ---")
-        checkpoint = torch.load(RESUME_CHECKPOINT_PATH, map_location=DEVICE)
-
-        # 直接加载
-        model.load_state_dict(checkpoint['model_state_dict'])
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-
-        if 'scheduler_state_dict' in checkpoint:
-            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-            print("学习率调度器状态恢复成功。")
-        else:
-            print("警告: 在断点文件中未找到学习率调度器状态。")
-        start_epoch = checkpoint['epoch'] + 1
-        # 兼容旧的checkpoint（可能保存的是loss）
-        best_val_miou = checkpoint.get('miou', checkpoint.get('loss', 0.0))
-
-        print(f"恢复成功！将从 Epoch {start_epoch} 开始训练。")
-        print(f"已记录的最佳验证mIoU为: {best_val_miou:.4f}")
-    else:
-        print("\n--- 将从头开始进行新的训练 ---")
+    config = run_settings("parihaka", seed, DECODER_MODE, SPLIT_NPZ_PATH, LINEAR_PROBE, SDP_FUSE_AT,
+                          USE_P16_ONLY_MAIN, EPOCHS, BATCH_SIZE, ACCUMULATION_STEPS,
+                          LR_ENC, LR_DEC, LR_LORA, 0.0, NUM_WORKERS)
+    start_epoch, best_val_miou, significant_miou, patience_counter = 0, 0.0, 0.0, 0
+    if RESUME_CHECKPOINT_PATH:
+        start_epoch, best_val_miou, significant_miou, patience_counter = resume_training(
+            RESUME_CHECKPOINT_PATH, model, optimizer, scheduler, scaler,
+            (train_dataloader, val_dataloader), config)
+    print(f"Epoch index {start_epoch}, best validation mIoU {best_val_miou}, config {config}")
 
     # --- 开始训练循环 ---
     for epoch in range(start_epoch, EPOCHS):
@@ -614,35 +505,18 @@ def main(seed: int = SEED):
 
 
         # 早停逻辑：只根据 mIoU 判断并保存最佳模型
-        delta = (current_val_miou - best_val_miou) if best_val_miou is not None else float('inf')
-        if (best_val_miou is None) or (current_val_miou > best_val_miou + min_delta):
-            best_val_miou = current_val_miou
-
-            patience_counter = 0  # 重置耐心计数器
-
-            checkpoint_path = ckpt_dir_seed / f"seed:{seed}_{epoch + 1}轮_mIoU_{best_val_miou:.4f}.pth"
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'scheduler_state_dict': scheduler.state_dict(),
-                'miou': float(best_val_miou),  # 保存 miou
-            }, checkpoint_path)
-
-            if best_val_miou is not None and delta != float('inf'):
-                print(
-                    f"🎉 发现更优模型 (mIoU)，提升 {delta:.6f} ≥ min_delta={min_delta:.4f}，已保存至: {checkpoint_path}")
-            else:
-                print(f"🎉 首次记录最佳 mIoU，已保存至: {checkpoint_path}")
-
+        significant = current_val_miou > significant_miou + min_delta
+        is_best = significant
+        if significant:
+            significant_miou, patience_counter = current_val_miou, 0
         else:
             patience_counter += 1
-            if current_val_miou > best_val_miou:
-                # 有微小提升但未达到 min_delta，不重置耐心、不保存
-                print(
-                    f"mIoU 略有提升 {delta:.6f}，但未超过 min_delta={min_delta:.4f}。当前耐心: {patience_counter}/{patience}")
-            else:
-                print(f"mIoU 没有改善。当前耐心: {patience_counter}/{patience}")
+        if is_best:
+            best_val_miou = current_val_miou
+            checkpoint_path = ckpt_dir_seed / f"{DECODER_MODE}_seed{seed}_epoch{epoch + 1}_mIoU{best_val_miou:.4f}.pth"
+            save_training(checkpoint_path, model, optimizer, scheduler, scaler,
+                          (train_dataloader, val_dataloader), config, epoch, best_val_miou,
+                          significant_miou, patience_counter)
 
         if patience_counter >= patience:
             print(f"mIoU 已连续 {patience} 个 epoch 未达到 min_delta 提升（{min_delta:.4f}），触发早停。")
@@ -655,16 +529,22 @@ def main(seed: int = SEED):
 # ==============================================================================
 # 4. 脚本入口
 # ==============================================================================
-# if __name__ == "__main__":
-#     main()
+def cli_main(argv=None):
+    global IMAGE_NPZ_PATH, LABEL_NPZ_PATH, SPLIT_NPZ_PATH
+    global WEIGHTS_PATH, CHECKPOINT_DIR, LOG_DIR, RESUME_CHECKPOINT_PATH, DECODER_MODE, LINEAR_PROBE
+    global EPOCHS, BATCH_SIZE, NUM_WORKERS, LR_ENC, LR_DEC, LR_LORA, SDP_FUSE_AT, USE_P16_ONLY_MAIN
+    args = train_args("parihaka", ROOT, argv)
+    IMAGE_NPZ_PATH, LABEL_NPZ_PATH, SPLIT_NPZ_PATH = args.image, args.label, args.split_npz
+    WEIGHTS_PATH, RESUME_CHECKPOINT_PATH = args.pretrained, args.resume
+    DECODER_MODE, LINEAR_PROBE = args.decoder, args.linear_probe
+    run_dir = args.output_dir / ("frozen_naive" if LINEAR_PROBE else DECODER_MODE)
+    CHECKPOINT_DIR, LOG_DIR = run_dir / "checkpoints", run_dir / "tb_logs"
+    EPOCHS, BATCH_SIZE, NUM_WORKERS = args.epochs, args.batch_size, args.num_workers
+    LR_ENC, LR_DEC, LR_LORA = args.lr_enc, args.lr_dec, args.lr_lora
+    SDP_FUSE_AT, USE_P16_ONLY_MAIN = args.sdp_fuse_at, args.p16_only
+    for seed in args.seeds:
+        main(seed=seed)
+
+
 if __name__ == "__main__":
-    seeds = [2025,1557]
-
-    for s in seeds:
-        print("\n" + "=" * 80)
-        print(f"========= Start training with seed = {s} =========")
-        print("=" * 80 + "\n")
-
-        main(seed=s)
-
-        torch.cuda.empty_cache()
+    cli_main()

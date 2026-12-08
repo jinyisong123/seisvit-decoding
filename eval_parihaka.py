@@ -7,9 +7,14 @@ import cv2
 import numpy as np
 import torch
 from tqdm import tqdm
-import torch
-from train_parihaka import build_FPN_model, prepare_gold_standard_dataloaders, SEED as TRAIN_SEED
+from torch.utils.data import DataLoader
+from paper_results import paper_row, write_rows
+from metrics_cmd import ComponentDice
+from checkpoint_io import check_sdp_config, load_evaluation_state, place_sdp, set_sdp_precision
+from preprocessing import AmplitudeTransform, PARIHAKA_RANGE
+from dataset_parihaka import PredefinedSliceDataset
 from Function import (
+    build_FPN_model,
     build_baseline_model,
     build_naive_model,
     build_aspp_model,
@@ -20,23 +25,17 @@ from Function import (
 # ==============================================================================
 # 评估配置
 # ==============================================================================
-## 模型权重
-ROOT = Path(__file__).resolve().parents[0]
-CHECKPOINT_PATH = ""  # set via --ckpt
+ROOT = Path(__file__).resolve().parent
 ## Dinov3的预训练模型权重
-DINOV3_PRETRAIN_WEIGHTS = ""  # set via --pretrained
-IMAGE_NPZ_PATH = ROOT / "data_train.npz"
-LABEL_NPZ_PATH = ROOT / "labels_train.npz"
+DINOV3_PRETRAIN_WEIGHTS = ROOT / "weight" / "dinov3_vitl16_pretrain_sat493m-eadcf0ff.pth"
+IMAGE_NPZ_PATH = ROOT / "data" / "parihaka" / "parihaka_data_train.npz"
+LABEL_NPZ_PATH = ROOT / "data" / "parihaka" / "parihaka_labels_train.npz"
 ## 我们固定的测试集划分
-SPLIT_NPZ_PATH = ROOT / "splits_current_run.npz"
-SEED = TRAIN_SEED
+SPLIT_NPZ_PATH = ROOT / "splits" / "parihaka" / "splits_current_run.npz"
 IMAGE_KEY = "data"
 LABEL_KEY = "labels"
-ORIENTATIONS_TO_INCLUDE = ["X", "Y"]
 # 解码器模式：'naive' / 'baseline_fpn' / 'SDP' / 'aspp' / 'segformer' / 'mla'/ 'sum_p8'
 DECODER_MODE = "SDP"
-# SDP 消融开关
-USE_P16_ONLY_MAIN = False
 DINOV3_MODEL_NAME = "dinov3_vitl16"
 NUM_CLASSES = 6
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -341,6 +340,10 @@ def run_evaluation(
     device: torch.device,
     dataset_name: str,
     extra_metrics: dict | None = None,
+    *,
+    csv_path: Path = NEW_RESULTS_CSV,
+    cmd_csv: Path | None = None,
+    paper_rows=None,
 ):
     """
     在给定 dataloader 上评估模型，并打印与保存结果。
@@ -349,7 +352,8 @@ def run_evaluation(
       - 区域指标：mIoU / Dice / Pixel Accuracy / MCA / FWIoU
       - BF1：由语义 argmax 导出边界，与细 GT 边界对比
     """
-    metrics_calculator = SegmentationMetrics(num_classes=NUM_CLASSES)
+    cmd = ComponentDice("parihaka") if cmd_csv is not None or paper_rows is not None else None
+    metrics_calculator = SegmentationMetrics(num_classes=NUM_CLASSES, device=torch.device("cpu"))
 
     # BF1（语义口径）的累计计数
     bf1_sem_tp_p = 0
@@ -369,7 +373,6 @@ def run_evaluation(
                 images, facies_labels = batch
 
             images = images.to(device)
-            facies_labels = facies_labels.to(device)
 
             outputs = model(images)
 
@@ -378,6 +381,9 @@ def run_evaluation(
             # 区域指标
             predictions = facies_logits.argmax(dim=1)
             metrics_calculator.update(predictions, facies_labels)
+            if cmd is not None:
+                for gt, pred in zip(facies_labels.cpu().numpy(), predictions.cpu().numpy()):
+                    cmd.update(gt, pred)
 
             # BF1（语义口径）
             s_tp_p, s_pred, s_tp_r, s_gt = bf1_counts_from_semantic_logits(
@@ -390,6 +396,8 @@ def run_evaluation(
             bf1_sem_tp_r += s_tp_r
             bf1_sem_gt += s_gt
 
+    if cmd_csv is not None:
+        cmd.write_csv(cmd_csv, dataset_name)
     results = metrics_calculator.get_results()
 
     print("\n" + "=" * 60)
@@ -425,11 +433,15 @@ def run_evaluation(
         f"F1={sem_F1:.4f} (P={sem_P:.4f}, R={sem_R:.4f}), tol={BOUNDARY_TOL_RATIO}"
     )
 
-    # 结果写入 CSV
-    NEW_RESULTS_CSV.parent.mkdir(parents=True, exist_ok=True)
-    write_header = (not NEW_RESULTS_CSV.exists()) or (NEW_RESULTS_CSV.stat().st_size == 0)
+    if paper_rows is not None:
+        paper_rows.append(paper_row("parihaka", dataset_name.removesuffix(" Test"), results["mIoU"],
+                                    results["FWIoU"], sem_F1, results["MCA"], results["IoU"], cmd))
 
-    with NEW_RESULTS_CSV.open("a", newline="") as f:
+    # 结果写入 CSV
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = (not csv_path.exists()) or (csv_path.stat().st_size == 0)
+
+    with csv_path.open("a", newline="") as f:
         writer = csv.writer(f)
         if write_header:
             writer.writerow(
@@ -475,11 +487,13 @@ def run_evaluation(
             ]
         )
 
-    print(f"已将结果追加写入: {NEW_RESULTS_CSV.resolve()}\n")
+    print(f"已将结果追加写入: {csv_path.resolve()}\n")
 
     return {
         "mIoU": float(results["mIoU"]),
         "BF1": float(sem_F1),
+        "FWIoU": float(results["FWIoU"]),
+        "MCA": float(results["MCA"]),
         "PA": float(results["Pixel Accuracy"]),
         "mPA": float(results["Mean Pixel Accuracy"]),
         "MeanDice": float(results["Mean Dice"]),
@@ -492,139 +506,143 @@ def run_evaluation(
 # ==============================================================================
 
 
-def _legacy_main():
+_normalize_parihaka = AmplitudeTransform(*PARIHAKA_RANGE)
+
+
+def test_loaders(image_path, label_path, split_path, batch_size, num_workers):
+    with np.load(image_path) as f:
+        images = f[IMAGE_KEY]
+    with np.load(label_path) as f:
+        labels = f[LABEL_KEY]
+    if images.shape != labels.shape:
+        raise ValueError(f"Parihaka image and label shapes differ: {images.shape} vs {labels.shape}")
+    with np.load(split_path, allow_pickle=True) as f:
+        maps = {key: list(f[key]) for key in ("id_test", "ood_test")}
+    for split, name in (("id_test", "ID Test"), ("ood_test", "OOD Test")):
+        dataset = PredefinedSliceDataset(images, labels, maps[split],
+                                         torch_transform=_normalize_parihaka, is_1_indexed_label=True)
+        loader = DataLoader(dataset, batch_size=batch_size, num_workers=num_workers, shuffle=False,
+                            pin_memory=DEVICE.type == "cuda")
+        yield name, loader
+
+
+def load_parihaka_weights(model, checkpoint_path, decoder):
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if decoder == "SDP":
+        check_sdp_config(checkpoint, checkpoint_path, "parihaka",
+                         fuse_at=model.decoder.fuse_at, p16_only=model.decoder.p16_only)
+    return load_evaluation_state(model, checkpoint, decoder, parihaka=True)
+
+
+def evaluate_checkpoint(args):
     print("=" * 60)
     print("开始在 '分布内' 和 '分布外' 测试集上进行模型量化评估...")
-    print(f"加载模型权重自: {CHECKPOINT_PATH}")
+    print(f"加载模型权重自: {args.ckpt}")
     print("=" * 60)
 
     # 1. 构建模型并加载权重
     print("\n正在构建模型并加载预训练权重...")
-    if DECODER_MODE == "baseline_fpn":
+    if args.decoder == "baseline_fpn":
         print("[MODEL] 使用朴素 FPN 解码器 (SETR-MLA 风格变体).")
         model = build_baseline_model(
             NUM_CLASSES,
             DINOV3_MODEL_NAME,
-            DINOV3_PRETRAIN_WEIGHTS,
+            args.pretrained,
         )
-    elif DECODER_MODE == "SDP":
+    elif args.decoder == "SDP":
         print("[MODEL] 使用语义深度金字塔 SDP 解码器.")
         model = build_FPN_model(
             NUM_CLASSES,
             DINOV3_MODEL_NAME,
-            DINOV3_PRETRAIN_WEIGHTS,
-            p16_only=USE_P16_ONLY_MAIN,
+            args.pretrained,
+            p16_only=args.p16_only, fuse_at=args.sdp_fuse_at,
         )
-    elif DECODER_MODE == "naive":
+    elif args.decoder == "naive":
         print("[MODEL] 使用 Naive Head：DINOv3 + 1×1 Conv.")
         model = build_naive_model(
             NUM_CLASSES,
             DINOV3_MODEL_NAME,
-            DINOV3_PRETRAIN_WEIGHTS,
-        ).to(DEVICE)
-    elif DECODER_MODE == "aspp":
+            args.pretrained,
+        )
+    elif args.decoder == "aspp":
         print("[MODEL] 使用 ASPP 头（H/16 多空洞率 + 图像级池化）.")
         model = build_aspp_model(
             NUM_CLASSES,
             DINOV3_MODEL_NAME,
-            DINOV3_PRETRAIN_WEIGHTS,
+            args.pretrained,
             out_ch=256,
             aspp_rates=(1, 6, 12, 18),
-        ).to(DEVICE)
-    elif DECODER_MODE == "mla":
+        )
+    elif args.decoder == "mla":
         print("[MODEL] 使用经典 SETR-MLA 解码器 (4 层 ViT 特征 1/16→1/4 concat).")
         model = build_mla_model(
             NUM_CLASSES,
             DINOV3_MODEL_NAME,
-            DINOV3_PRETRAIN_WEIGHTS,
+            args.pretrained,
             mid_channels=256,
 
-        ).to(DEVICE)
-    elif DECODER_MODE == "segformer":
+        )
+    elif args.decoder == "segformer":
         print("[MODEL] 使用 SegFormer-style MLP 解码头 (4 层 ViT 特征拼接).")
         model = build_segformer_model(
             NUM_CLASSES,
             DINOV3_MODEL_NAME,
-            DINOV3_PRETRAIN_WEIGHTS,
+            args.pretrained,
             embed_dim=256,
 
-        ).to(DEVICE)
-    elif DECODER_MODE == "sum_p8":
-        print("[MODEL] 消融实验：四层投影 -> 上采样至1/8 -> sum -> head")
-        model = build_flat_sum_p8_model(NUM_CLASSES, DINOV3_MODEL_NAME, DINOV3_PRETRAIN_WEIGHTS, out_ch=256).to(DEVICE)
-    else:
-        raise ValueError(
-            f"未知的 DECODER_MODE = {DECODER_MODE}，请使用 "
-            f"'naive' / 'baseline_fpn' / 'SDP' / 'aspp' / 'segformer' / 'mla'"
         )
+    elif args.decoder == "sum_p8":
+        print("[MODEL] 消融实验：四层投影 -> 上采样至1/8 -> sum -> head")
+        model = build_flat_sum_p8_model(NUM_CLASSES, DINOV3_MODEL_NAME, args.pretrained, out_ch=256)
+    else:
+        raise ValueError(f"Unknown decoder: {args.decoder}")
 
-    checkpoint = torch.load(CHECKPOINT_PATH, map_location=DEVICE)
-    missing = model.load_state_dict(checkpoint["model_state_dict"], strict=False)
-    print("[load] missing:", missing.missing_keys, " unexpected:", missing.unexpected_keys)
-    model.to(DEVICE)
-    print("模型加载成功！")
+    load_parihaka_weights(model, args.ckpt, args.decoder)
+    if args.decoder == "SDP":
+        place_sdp(model, DEVICE, args.cpu_decoder)
+    else:
+        model.to(DEVICE)
 
-    # 2. 准备数据集
-    print("\n正在准备数据集...")
-    train_loader, val_loader, id_test_loader, ood_test_loader, _ = prepare_gold_standard_dataloaders(
-        image_npz_path=IMAGE_NPZ_PATH,
-        label_npz_path=LABEL_NPZ_PATH,
-        image_key=IMAGE_KEY,
-        label_key=LABEL_KEY,
-        orientations_to_include=ORIENTATIONS_TO_INCLUDE,
-        batch_size=BATCH_SIZE,
-        num_workers=NUM_WORKERS,
-        block_size=50,  # 与训练时保持一致
-        num_classes_for_dataset=NUM_CLASSES,
-        split_npz_path=SPLIT_NPZ_PATH,
-        is_1_indexed_label=True,
-        seed=SEED,
-    )
-    print(f"\n分布内 (ID) 测试集已就绪，包含 {len(id_test_loader.dataset)} 个样本。")
-    print(f"分布外 (OOD) 测试集已就绪，包含 {len(ood_test_loader.dataset)} 个样本。")
-
-    # 3. 在 ID / OOD 上运行评估
-    run_evaluation(
-        model,
-        id_test_loader,
-        DEVICE,
-        "ID Test",
-        extra_metrics=None,
-    )
-
-    run_evaluation(
-        model,
-        ood_test_loader,
-        DEVICE,
-        "OOD Test",
-        extra_metrics=None,
-    )
-
-    print("所有评估任务完成！")
+    paper_rows = [] if args.paper_csv else None
+    for name, loader in test_loaders(args.image_npz, args.label_npz, args.split_npz, args.batch_size, args.num_workers):
+        print(f"{name}: {len(loader.dataset)} slices")
+        run_evaluation(model, loader, DEVICE, name, csv_path=args.save_csv, cmd_csv=args.cmd_csv, paper_rows=paper_rows)
+    if paper_rows is not None:
+        write_rows(args.paper_csv, [dict(row, checkpoint=args.ckpt.name) for row in paper_rows])
 
 
 def cli_main():
     import argparse
-    from pathlib import Path
 
-    parser = argparse.ArgumentParser(description="Evaluate on Parihaka (ID/OOD) using your existing loaders.")
-    parser.add_argument("--ckpt", type=str, required=True, help="Checkpoint path (.pth)")
-    parser.add_argument("--pretrained", type=str, default="", help="DINOv3 pretrained weights path")
-    parser.add_argument("--decoder", type=str, default="SDP",
-                        choices=["naive","baseline_fpn","SDP","aspp","segformer","mla","sum_p8"],
-                        help="Decoder mode")
-    parser.add_argument("--save_csv", type=str, default="outputs/metrics_eval_v2.csv", help="CSV to append metrics")
+    parser = argparse.ArgumentParser(description="Evaluate a checkpoint on the Parihaka ID and OOD test splits.")
+    parser.add_argument("--ckpt", type=Path, required=True, help="Trained checkpoint (.pth)")
+    parser.add_argument("--pretrained", type=Path, default=DINOV3_PRETRAIN_WEIGHTS, help="DINOv3 pretrained weights")
+    parser.add_argument("--decoder", default=DECODER_MODE,
+                        choices=["naive", "baseline_fpn", "SDP", "aspp", "segformer", "mla", "sum_p8"])
+    parser.add_argument("--image_npz", type=Path, default=IMAGE_NPZ_PATH, help="Volume with the 'data' array")
+    parser.add_argument("--label_npz", type=Path, default=LABEL_NPZ_PATH, help="Volume with the 'labels' array")
+    parser.add_argument("--split_npz", type=Path, default=SPLIT_NPZ_PATH, help="Fixed split file")
+    parser.add_argument("--batch_size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--num_workers", type=int, default=NUM_WORKERS)
+    parser.add_argument("--cpu_decoder", action="store_true", help="Run only the SDP encoder on GPU to save VRAM")
+    parser.add_argument("--sdp_fuse_at", type=int, choices=(4, 8, 16), default=8)
+    parser.add_argument("--p16_only", action="store_true")
+    parser.add_argument("--save_csv", type=Path, default=NEW_RESULTS_CSV, help="CSV to append metrics to")
+    parser.add_argument("--cmd_csv", type=Path, help="Also write component-level paper metrics")
+    parser.add_argument("--paper_csv", type=Path, help="Write full-precision paper metrics including CMD")
     args = parser.parse_args()
+    for option in ("ckpt", "pretrained", "image_npz", "label_npz", "split_npz"):
+        path = getattr(args, option)
+        if not path.is_file():
+            parser.error(f"--{option} file not found: {path}")
+    if args.cpu_decoder and args.decoder != "SDP":
+        parser.error("--cpu_decoder is supported for SDP")
+    if (args.p16_only or args.sdp_fuse_at != 8) and args.decoder != "SDP":
+        parser.error("Fusion options apply to SDP only")
+    if args.decoder == "SDP":
+        set_sdp_precision("parihaka")
+    evaluate_checkpoint(args)
 
-    global CHECKPOINT_PATH, DINOV3_PRETRAIN_WEIGHTS, DECODER_MODE, NEW_RESULTS_CSV
-    CHECKPOINT_PATH = args.ckpt
-    DINOV3_PRETRAIN_WEIGHTS = args.pretrained
-    DECODER_MODE = args.decoder
-    NEW_RESULTS_CSV = Path(args.save_csv)
-
-    if not CHECKPOINT_PATH:
-        raise ValueError("You must provide --ckpt")
-    _legacy_main()
 
 if __name__ == "__main__":
     cli_main()

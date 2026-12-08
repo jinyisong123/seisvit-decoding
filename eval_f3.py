@@ -4,6 +4,9 @@ from pathlib import Path
 from torch import nn
 from tqdm import tqdm
 import cv2
+from paper_results import paper_row, write_rows
+from metrics_cmd import ComponentDice
+from checkpoint_io import check_sdp_config, load_evaluation_state, set_sdp_precision
 from dataset_f3 import build_f3_test_loader
 from Function import (
     build_FPN_model, build_baseline_model, build_naive_model, build_aspp_model,
@@ -199,15 +202,16 @@ def _labels_to_boundary(
     """
     h, w = lbl.shape
     if ignore_index is not None:
-        tmp = lbl.copy()
+        tmp = lbl.astype(np.int32, copy=True)
         tmp[lbl == ignore_index] = -9999
         lbl = tmp
 
-    k = 1 if connectivity == 8 else 0
+    if connectivity not in (4, 8):
+        raise ValueError("Connectivity must be 4 or 8")
     boundary = np.zeros_like(lbl, dtype=np.uint8)
-    for dy in (-k, 0, k):
-        for dx in (-k, 0, k):
-            if dy == 0 and dx == 0:
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if (dy == 0 and dx == 0) or (connectivity == 4 and dy != 0 and dx != 0):
                 continue
             y0 = max(0, -dy); y1 = min(h, h - dy)
             x0 = max(0, -dx); x1 = min(w, w - dx)
@@ -324,6 +328,32 @@ def build_bridgenet_f3(num_classes: int) -> torch.nn.Module:
     )
     return model
 
+@torch.no_grad()
+def _collect_counts(model, dataloader, device, dataset_name, cmd=None):
+    model.eval()
+    hist = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=np.int64)
+    boundary = np.zeros(4, dtype=np.int64)
+    for images, labels in tqdm(dataloader, desc=f"Eval {dataset_name}"):
+        outputs = model(images.to(device))
+        logits = outputs["main"] if isinstance(outputs, dict) else outputs
+        predictions = logits.argmax(1).cpu().numpy()
+        for pred, gt in zip(predictions, labels.cpu().numpy()):
+            hist += _confusion_from_pred_gt(pred, gt, NUM_CLASSES, IGNORE_INDEX)
+            if cmd is not None:
+                cmd.update(gt, pred)
+        boundary += bf1_counts_from_semantic_logits_ignore(logits, labels, ignore_index=IGNORE_INDEX)
+    return hist, boundary
+
+
+def _report_counts(hist, boundary, dataset_name, csv_path):
+    results = _metrics_from_hist(hist)
+    precision, recall, bf1 = compute_bf1_from_counts(*map(int, boundary))
+    _print_metrics(dataset_name, results, bf1)
+    if csv_path is not None:
+        write_results_to_csv(dataset_name, results, bf1, csv_path=csv_path)
+    return results, (precision, recall, bf1)
+
+
 def evaluate_on_loader(
     model: torch.nn.Module,
     dataloader,
@@ -331,50 +361,10 @@ def evaluate_on_loader(
     device: torch.device = DEVICE,
     csv_path: Path | None = F3_RESULTS_CSV,
 ):
-    model.eval()
-    hist_total = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=np.int64)
+    hist, boundary = _collect_counts(model, dataloader, device, dataset_name)
+    return _report_counts(hist, boundary, dataset_name, csv_path)
 
-    bf1_tp_prec_sum = 0
-    bf1_pred_pos_sum = 0
-    bf1_tp_rec_sum = 0
-    bf1_gt_pos_sum = 0
 
-    with torch.no_grad():
-        for images, labels in tqdm(dataloader, desc=f"Eval {dataset_name}"):
-            images = images.to(device)
-            labels = labels.to(device)
-
-            out = model(images)
-            # 与现有代码保持一致：模型输出 dict 时使用 out["main"]
-            facies_logits = out["main"] if isinstance(out, dict) else out
-
-            # 混淆矩阵
-            preds = torch.argmax(facies_logits, dim=1).cpu().numpy()
-            gts = labels.cpu().numpy()
-            for n in range(preds.shape[0]):
-                hist_total += _confusion_from_pred_gt(
-                    preds[n], gts[n], NUM_CLASSES, ignore_index=IGNORE_INDEX
-                )
-
-            # 语义边界 BF1 统计
-            tp_p, pred_pos, tp_r, gt_pos = bf1_counts_from_semantic_logits_ignore(
-                facies_logits, labels, tol_ratio=0.003, ignore_index=IGNORE_INDEX
-            )
-            bf1_tp_prec_sum += tp_p
-            bf1_pred_pos_sum += pred_pos
-            bf1_tp_rec_sum += tp_r
-            bf1_gt_pos_sum += gt_pos
-
-    res = _metrics_from_hist(hist_total)
-    prec_b, rec_b, bf1 = compute_bf1_from_counts(
-        bf1_tp_prec_sum, bf1_pred_pos_sum, bf1_tp_rec_sum, bf1_gt_pos_sum
-    )
-    _print_metrics(dataset_name, res, bf1)
-    # 写入 CSV
-    if csv_path is not None:
-        write_results_to_csv(dataset_name, res, bf1, csv_path=csv_path)
-
-    return res, (prec_b, rec_b, bf1)
 def evaluate_on_two_loaders_combined(
     model: torch.nn.Module,
     dataloader1,
@@ -382,78 +372,36 @@ def evaluate_on_two_loaders_combined(
     dataset_name: str,
     device: torch.device = DEVICE,
     csv_path: Path | None = F3_RESULTS_CSV,
+    *,
+    part_names: tuple[str, str] | None = None,
+    cmd_csv: Path | None = None,
+    paper_rows=None,
 ):
-    """
-    在两个 dataloader (Test1 + Test2) 上联合计算一个混淆矩阵和一组 BF1 统计，
-    用于得到 Alaudah / U-Segformer-Hyper 那种 "Test1+Test2" 综合指标。
-    """
-    model.eval()
+    """Pool Test1 and Test2 pixel and boundary counts before computing TestAll."""
     hist_total = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=np.int64)
+    boundary_total = np.zeros(4, dtype=np.int64)
+    combined_cmd = ComponentDice("f3") if cmd_csv is not None or paper_rows is not None else None
+    for i, loader in enumerate((dataloader1, dataloader2)):
+        name = part_names[i] if part_names else f"{dataset_name} (part {i+1}/2)"
+        cmd = ComponentDice("f3") if combined_cmd is not None else None
+        hist, boundary = _collect_counts(model, loader, device, name, cmd)
+        if cmd is not None:
+            if cmd_csv is not None:
+                cmd.write_csv(cmd_csv, name)
+            combined_cmd.merge(cmd)
+        hist_total += hist
+        boundary_total += boundary
+        if part_names:
+            _report_counts(hist, boundary, name, csv_path)
+    if cmd_csv is not None:
+        combined_cmd.write_csv(cmd_csv, dataset_name)
+    results, boundary = _report_counts(hist_total, boundary_total, dataset_name, csv_path)
+    if paper_rows is not None:
+        paper_rows.append(paper_row("f3", "TestAll", results["mIoU"], results["FWIoU"], boundary[2],
+                                    results["MCA"], results["IoU"], combined_cmd))
+    return results, boundary
 
-    bf1_tp_prec_sum = 0
-    bf1_pred_pos_sum = 0
-    bf1_tp_rec_sum = 0
-    bf1_gt_pos_sum = 0
 
-    with torch.no_grad():
-        # 先跑 Test1
-        for images, labels in tqdm(dataloader1, desc=f"Eval {dataset_name} (part 1/2)"):
-            images = images.to(device)
-            labels = labels.to(device)
-
-            out = model(images)
-            facies_logits = out["main"] if isinstance(out, dict) else out
-
-            preds = torch.argmax(facies_logits, dim=1).cpu().numpy()
-            gts = labels.cpu().numpy()
-            for n in range(preds.shape[0]):
-                hist_total += _confusion_from_pred_gt(
-                    preds[n], gts[n], NUM_CLASSES, ignore_index=IGNORE_INDEX
-                )
-
-            tp_p, pred_pos, tp_r, gt_pos = bf1_counts_from_semantic_logits_ignore(
-                facies_logits, labels, tol_ratio=0.003, ignore_index=IGNORE_INDEX
-            )
-            bf1_tp_prec_sum += tp_p
-            bf1_pred_pos_sum += pred_pos
-            bf1_tp_rec_sum += tp_r
-            bf1_gt_pos_sum += gt_pos
-
-        # 再跑 Test2
-        for images, labels in tqdm(dataloader2, desc=f"Eval {dataset_name} (part 2/2)"):
-            images = images.to(device)
-            labels = labels.to(device)
-
-            out = model(images)
-            facies_logits = out["main"] if isinstance(out, dict) else out
-
-            preds = torch.argmax(facies_logits, dim=1).cpu().numpy()
-            gts = labels.cpu().numpy()
-            for n in range(preds.shape[0]):
-                hist_total += _confusion_from_pred_gt(
-                    preds[n], gts[n], NUM_CLASSES, ignore_index=IGNORE_INDEX
-                )
-
-            tp_p, pred_pos, tp_r, gt_pos = bf1_counts_from_semantic_logits_ignore(
-                facies_logits, labels, tol_ratio=0.003, ignore_index=IGNORE_INDEX
-            )
-            bf1_tp_prec_sum += tp_p
-            bf1_pred_pos_sum += pred_pos
-            bf1_tp_rec_sum += tp_r
-            bf1_gt_pos_sum += gt_pos
-
-    # 统一从“Test1+Test2”的总混淆矩阵里算指标
-    res = _metrics_from_hist(hist_total)
-    prec_b, rec_b, bf1 = compute_bf1_from_counts(
-        bf1_tp_prec_sum, bf1_pred_pos_sum, bf1_tp_rec_sum, bf1_gt_pos_sum
-    )
-
-    _print_metrics(dataset_name, res, bf1)
-
-    if csv_path is not None:
-        write_results_to_csv(dataset_name, res, bf1, csv_path=csv_path)
-
-    return res, (prec_b, rec_b, bf1)
 def evaluate_on_loader_bridgenet(
     model: torch.nn.Module,
     dataloader,
@@ -541,6 +489,7 @@ def build_model_for_eval(
     weights_path: str | Path,
     checkpoint_path: str | Path,
     p16_only: bool = False,
+    fuse_at: int = 8,
 ):
     """
     和你训练脚本里构建模型的逻辑保持一致：
@@ -553,7 +502,7 @@ def build_model_for_eval(
     elif decoder_mode == "SDP":
         model = build_FPN_model(
             num_classes, model_name, weights_path,
-            p16_only=p16_only,
+            p16_only=p16_only, fuse_at=fuse_at,
         )
     elif decoder_mode == "aspp":
         model = build_aspp_model(
@@ -582,10 +531,12 @@ def build_model_for_eval(
         raise ValueError(f"Unknown decoder_mode={decoder_mode}")
 
     # 下面这段加载 ckpt 的逻辑对 BridgeNet 同样适用
-    ckpt = torch.load(checkpoint_path, map_location="cpu")
-    state_dict = ckpt.get("model_state_dict", ckpt)
-    missing = model.load_state_dict(state_dict, strict=False)
-    print("[load] missing:", missing.missing_keys, " unexpected:", missing.unexpected_keys)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if decoder_mode == "SDP":
+        check_sdp_config(ckpt, checkpoint_path, "f3", fuse_at=fuse_at, p16_only=p16_only)
+    load_evaluation_state(model, ckpt, decoder_mode)
+    if decoder_mode == "bridgenet":
+        model = BridgeNetEvalWrapper(model)
 
     model.to(DEVICE)
     return model
@@ -598,15 +549,20 @@ def build_model_for_eval(
 
 def cli_main():
     import argparse
-    from pathlib import Path
 
     parser = argparse.ArgumentParser(description="Evaluate on F3 test_once (test1/test2).")
     parser.add_argument("--ckpt", type=str, required=True, help="Checkpoint path (.pth)")
-    parser.add_argument("--pretrained", type=str, required=False, default="", help="DINOv3 pretrained weights (not used for bridgenet)")
+    parser.add_argument(
+        "--pretrained", type=Path,
+        default=Path(__file__).resolve().parent / "weight" / "dinov3_vitl16_pretrain_sat493m-eadcf0ff.pth",
+        help="DINOv3 pretrained weights (not used for bridgenet)",
+    )
     parser.add_argument("--decoder", type=str, default="SDP",
                         choices=["naive","baseline_fpn","SDP","aspp","segformer","mla","sum_p8","bridgenet"],
                         help="Decoder mode")
     parser.add_argument("--model_name", type=str, default="dinov3_vitl16")
+    parser.add_argument("--sdp_fuse_at", type=int, choices=(4, 8, 16), default=8)
+    parser.add_argument("--p16_only", action="store_true")
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--num_workers", type=int, default=8)
     parser.add_argument("--num_classes", type=int, default=6)
@@ -615,10 +571,20 @@ def cli_main():
     parser.add_argument("--test2_seismic", type=str, required=True)
     parser.add_argument("--test2_label", type=str, required=True)
     parser.add_argument("--save_csv", type=str, default="", help="If set, append metrics to this csv")
+    parser.add_argument("--cmd_csv", type=Path, help="Also write component-level paper metrics")
+    parser.add_argument("--paper_csv", type=Path, help="Write full-precision paper metrics including CMD")
     args = parser.parse_args()
 
     global NUM_CLASSES
     NUM_CLASSES = args.num_classes
+    if not Path(args.ckpt).is_file():
+        parser.error(f"--ckpt file not found: {args.ckpt}")
+    if args.decoder != "bridgenet" and not args.pretrained.is_file():
+        parser.error(f"--pretrained file not found: {args.pretrained}")
+    if args.decoder == "SDP":
+        set_sdp_precision("f3")
+    elif args.p16_only or args.sdp_fuse_at != 8:
+        parser.error("Fusion options apply to SDP only")
 
     test1_loader = build_f3_test_loader(
         image_npy_path=Path(args.test1_seismic),
@@ -637,27 +603,26 @@ def cli_main():
         is_1_indexed_label=False,
     )
 
-    weights_path = Path(args.pretrained) if args.pretrained else Path("")
     model = build_model_for_eval(
         decoder_mode=args.decoder,
         num_classes=args.num_classes,
         model_name=args.model_name,
-        weights_path=weights_path,
+        weights_path=args.pretrained,
         checkpoint_path=Path(args.ckpt),
+        p16_only=args.p16_only, fuse_at=args.sdp_fuse_at,
     )
 
-    # Evaluate
-    res1 = evaluate_on_loader(model, test1_loader, dataset_name="F3-Test1", device=DEVICE, csv_path=None)
-    res2 = evaluate_on_loader(model, test2_loader, dataset_name="F3-Test2", device=DEVICE, csv_path=None)
-    res_all = evaluate_on_two_loaders_combined(model, test1_loader, test2_loader, dataset_name="F3-TestAll", device=DEVICE, csv_path=None)
-
-    if args.save_csv:
-        csv_path = Path(args.save_csv)
+    csv_path = Path(args.save_csv) if args.save_csv else None
+    if csv_path is not None:
         csv_path.parent.mkdir(parents=True, exist_ok=True)
-        write_results_to_csv(csv_path, res1)
-        write_results_to_csv(csv_path, res2)
-        write_results_to_csv(csv_path, res_all)
-        print(f"[OK] Metrics appended to: {csv_path.resolve()}")
+    paper_rows = [] if args.paper_csv else None
+    evaluate_on_two_loaders_combined(
+        model, test1_loader, test2_loader, dataset_name="F3-TestAll", device=DEVICE,
+        csv_path=csv_path, part_names=("F3-Test1", "F3-Test2"), cmd_csv=args.cmd_csv, paper_rows=paper_rows,
+    )
+    if paper_rows is not None:
+        write_rows(args.paper_csv, [dict(row, checkpoint=Path(args.ckpt).name) for row in paper_rows])
+
 
 if __name__ == "__main__":
     cli_main()

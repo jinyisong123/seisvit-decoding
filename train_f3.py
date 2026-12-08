@@ -8,7 +8,10 @@ import os
 import numpy as np
 from pathlib import Path
 from dataset_f3 import prepare_f3_dataloaders
+from training_cli import train_args, run_settings
+from training_state import resume_training, save_training
 from Function import (
+    build_flat_sum_p8_model,
     set_global_seed, seed_worker,
     build_FPN_model, build_baseline_model,
     build_naive_model, build_aspp_model,
@@ -36,7 +39,7 @@ LR_LORA = LR_DEC  # LoRA（若有）
 WD_ENC = 0.05
 WD_DEC = 0.01
 # --- 解码器模式： 'naive' / 'baseline_fpn' / 'SDP' / 'aspp' / 'segformer' / 'mla'
-DECODER_MODE = "baseline_fpn"
+DECODER_MODE = "SDP"
 LINEAR_PROBE = False         # 线性探针总开关（冻结 encoder 只训 1×1 头,只在naive时生效）
 USE_P16_ONLY_MAIN = False   # 是否做“只用 P16 主头”的消融
 # --- FPN区有关参数 ---
@@ -57,17 +60,20 @@ IGNORE_INDEX = 255
 MODEL_NAME = "dinov3_vitl16"
 ROOT = Path(__file__).resolve().parents[0]
 # !!! DINOv3卫星预训练权重 !!!
-WEIGHTS_PATH = Path("weights") / "dinov3_vitl16_pretrain.pth"
+WEIGHTS_PATH = ROOT / "weight/dinov3_vitl16_pretrain_sat493m-eadcf0ff.pth"
 # F3数据体的.npy路径
-F3_IMAGE_NPY_PATH = Path("data") / "f3" / "train" / "train_seismic.npy"
-F3_LABEL_NPY_PATH = Path("data") / "f3" / "train" / "train_labels.npy"
+F3_IMAGE_NPY_PATH = ROOT / "data/f3/F3_train_seismic.npy"
+F3_LABEL_NPY_PATH = ROOT / "data/f3/F3_train_labels.npy"
 CHECKPOINT_DIR = Path("outputs") / "f3" / "run" / "checkpoints"
 LOG_DIR = Path("outputs") / "f3" / "run" / "tb_logs"
-F3_SPLIT_NPZ_PATH = Path("splits") / "f3" / "f3_splits.npz"
+F3_SPLIT_NPZ_PATH = ROOT / "splits" / "f3" / "f3_splits.npz"
 
 RESUME_CHECKPOINT_PATH = ""
 ## 不需要权重衰减的参数
 no_wd_keywords = ["bias", "norm", "bn", "gn", "ln", "pos_embed", "cls_token", "register"]
+
+FORMAL_F3_DECODERS = {"SDP", "baseline_fpn", "segformer", "mla"}
+
 
 def _is_backbone_param(name: str) -> bool:
     # 编码器的参数，都叫 encoder.xxx
@@ -113,7 +119,7 @@ def build_param_groups(model, lr_enc, lr_dec, lr_lora, wd_enc, wd_dec):
     if dec_no_wd:
         groups.append({"params": dec_no_wd, "lr": lr_dec, "weight_decay": 0.0})
     if lora_params:
-        groups.append({"params": lora_params, "lr": lr_lora, "weight_decay": 0.0})
+        groups.append({"params": lora_params, "lr": lr_lora, "weight_decay": wd_enc if DECODER_MODE in FORMAL_F3_DECODERS else 0.0})
     return groups
 
 
@@ -170,8 +176,10 @@ def main(seed: int = SEED):
     print(f"[RUN] SEED = {seed}")
     """主执行函数"""
     # # --- 创建目录 ---
-    CHECKPOINT_DIR.mkdir(exist_ok=True)
-    LOG_DIR.mkdir(exist_ok=True)
+    ckpt_dir_seed = CHECKPOINT_DIR / f"seed_{seed}"
+    log_dir_seed = LOG_DIR / f"seed_{seed}"
+    ckpt_dir_seed.mkdir(parents=True, exist_ok=True)
+    log_dir_seed.mkdir(parents=True, exist_ok=True)
 
     # --- 打印配置信息 ---
     print("=" * 50)
@@ -203,21 +211,7 @@ def main(seed: int = SEED):
     if DECODER_MODE == "naive":
         print("[MODEL] 使用 Naive Head：DINOv3 + 1×1 Conv.")
         model = build_naive_model(NUM_CLASSES, MODEL_NAME, WEIGHTS_PATH).to(DEVICE)
-        # ===== Linear Probe：冻结 encoder，仅训 1×1 头 =====
-        if LINEAR_PROBE:
-            if hasattr(model, "set_freeze_encoder"):
-                model.set_freeze_encoder(True)
-            else:
-                # 兼容：直接按前缀冻结
-                for n, p in model.named_parameters():
-                    if n.startswith(("encoder.", "backbone.", "base.")):
-                        p.requires_grad = False
-                if hasattr(model, "encoder"):
-                    model.encoder.eval()
-            # 检查一下
-            frozen = sum(p.numel() for n, p in model.named_parameters() if not p.requires_grad)
-            trainable = sum(p.numel() for n, p in model.named_parameters() if p.requires_grad)
-            print(f"[LinearProbe] frozen={frozen:,} | trainable={trainable:,} (should ~ only 1x1 head)")
+        model.set_freeze_encoder(LINEAR_PROBE)
     elif DECODER_MODE == "baseline_fpn":
         print("[MODEL] 使用朴素 FPN 解码器 (SETR-MLA 风格变体).")
         model = build_baseline_model(NUM_CLASSES, MODEL_NAME, WEIGHTS_PATH,).to(DEVICE)
@@ -245,6 +239,8 @@ def main(seed: int = SEED):
             WEIGHTS_PATH,
             embed_dim=256,  # 可以根据需要调，例如 128 / 256
         ).to(DEVICE)
+    elif DECODER_MODE == "sum_p8":
+        model = build_flat_sum_p8_model(NUM_CLASSES, MODEL_NAME, WEIGHTS_PATH).to(DEVICE)
     else:
         raise ValueError(f"Unknown DECODER_MODE = {DECODER_MODE}")
 
@@ -268,37 +264,23 @@ def main(seed: int = SEED):
     ## 学习率调度
     scheduler = LambdaLR(optimizer,lr_lambda=lambda e: warmup_cosine_lambda(e, LR_WARMUP_EPOCHS, EPOCHS),)
 
-    writer = SummaryWriter(log_dir=LOG_DIR)
+    writer = SummaryWriter(log_dir=log_dir_seed)
     #  初始化 GradScaler
     scaler = GradScaler()
-    start_epoch = 0
-    best_val_miou = 0.0
-    patience_counter = 0
-    # 恢复checkpoint的逻辑
-    if RESUME_CHECKPOINT_PATH and os.path.exists(RESUME_CHECKPOINT_PATH):
-        print(f"\n--- 正在从断点恢复训练: {RESUME_CHECKPOINT_PATH} ---")
-        checkpoint = torch.load(RESUME_CHECKPOINT_PATH, map_location=DEVICE)
-
-        # 直接加载，不需要 .module
-        model.load_state_dict(checkpoint['model_state_dict'])
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-
-        if 'scheduler_state_dict' in checkpoint:
-            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-            print("学习率调度器状态恢复成功。")
-        else:
-            print("警告: 在断点文件中未找到学习率调度器状态。")
-        start_epoch = checkpoint['epoch'] + 1
-        # 兼容旧的checkpoint（可能保存的是loss）
-        best_val_miou = checkpoint.get('miou', checkpoint.get('loss', 0.0))
-
-        print(f"恢复成功！将从 Epoch {start_epoch} 开始训练。")
-        print(f"已记录的最佳验证mIoU为: {best_val_miou:.4f}")
-    else:
-        print("\n--- 将从头开始进行新的训练 ---")
+    config = run_settings("f3", seed, DECODER_MODE, F3_SPLIT_NPZ_PATH, LINEAR_PROBE, SDP_FUSE_AT,
+                          USE_P16_ONLY_MAIN, EPOCHS, BATCH_SIZE, ACCUMULATION_STEPS,
+                          LR_ENC, LR_DEC, LR_LORA, WD_ENC if DECODER_MODE in FORMAL_F3_DECODERS else 0.0, NUM_WORKERS)
+    start_epoch, best_val_miou, significant_miou, patience_counter = 0, 0.0, 0.0, 0
+    if RESUME_CHECKPOINT_PATH:
+        start_epoch, best_val_miou, significant_miou, patience_counter = resume_training(
+            RESUME_CHECKPOINT_PATH, model, optimizer, scheduler, scaler,
+            (train_dataloader, val_dataloader), config)
+    print(f"Epoch index {start_epoch}, best validation mIoU {best_val_miou}, config {config}")
 
     # --- 开始训练循环 ---
     for epoch in range(start_epoch, EPOCHS):
+        if patience_counter >= patience:
+            break
         print(f"\n--- Epoch {epoch + 1}/{EPOCHS} ---")
         # Phase-1: 只 warm-up Aux 权重，其它增强已静音
         if FPN_AUX:
@@ -412,35 +394,18 @@ def main(seed: int = SEED):
 
 
         # 只根据 mIoU 判断并保存最佳模型
-        delta = (current_val_miou - best_val_miou) if best_val_miou is not None else float('inf')
-        if (best_val_miou is None) or (current_val_miou > best_val_miou + min_delta):
-            best_val_miou = current_val_miou
-
-            patience_counter = 0  # 重置耐心计数器
-
-            checkpoint_path = CHECKPOINT_DIR / f"seed:{seed}_{epoch + 1}轮_mIoU_{best_val_miou:.4f}.pth"
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'scheduler_state_dict': scheduler.state_dict(),
-                'miou': float(best_val_miou),  # 保存 miou
-            }, checkpoint_path)
-
-            if best_val_miou is not None and delta != float('inf'):
-                print(
-                    f"🎉 发现更优模型 (mIoU)，提升 {delta:.6f} ≥ min_delta={min_delta:.4f}，已保存至: {checkpoint_path}")
-            else:
-                print(f"🎉 首次记录最佳 mIoU，已保存至: {checkpoint_path}")
-
+        significant = current_val_miou > significant_miou + min_delta
+        is_best = current_val_miou > best_val_miou if DECODER_MODE in FORMAL_F3_DECODERS else significant
+        if significant:
+            significant_miou, patience_counter = current_val_miou, 0
         else:
             patience_counter += 1
-            if current_val_miou > best_val_miou:
-                # 有微小提升但未达到 min_delta，不重置耐心、不保存
-                print(
-                    f"mIoU 略有提升 {delta:.6f}，但未超过 min_delta={min_delta:.4f}。当前耐心: {patience_counter}/{patience}")
-            else:
-                print(f"mIoU 没有改善。当前耐心: {patience_counter}/{patience}")
+        if is_best:
+            best_val_miou = current_val_miou
+            checkpoint_path = ckpt_dir_seed / f"{DECODER_MODE}_seed{seed}_epoch{epoch + 1}_mIoU{best_val_miou:.4f}.pth"
+            save_training(checkpoint_path, model, optimizer, scheduler, scaler,
+                          (train_dataloader, val_dataloader), config, epoch, best_val_miou,
+                          significant_miou, patience_counter)
 
         if patience_counter >= patience:
             print(f"mIoU 已连续 {patience} 个 epoch 未达到 min_delta 提升（{min_delta:.4f}），触发早停。")
@@ -453,61 +418,22 @@ def main(seed: int = SEED):
 # ==============================================================================
 # 4. 脚本入口（开源版：命令行参数）
 # ==============================================================================
-def cli_main():
-    import argparse
-    from pathlib import Path
-
-    # declare globals early (Python rule: must appear before any reference)
-
-    parser = argparse.ArgumentParser(description="Train on F3 (open-source friendly).")
-    parser.add_argument("--image_npy", type=str, default=str(F3_IMAGE_NPY_PATH), help="Path to train_seismic.npy")
-    parser.add_argument("--label_npy", type=str, default=str(F3_LABEL_NPY_PATH), help="Path to train_labels.npy")
-    parser.add_argument("--pretrained", type=str, default=str(WEIGHTS_PATH), help="Path to DINOv3 pretrained weights")
-    parser.add_argument("--decoder", type=str, default=DECODER_MODE,
-                        choices=["naive","baseline_fpn","SDP","aspp","segformer","mla","sum_p8"],
-                        help="Decoder mode")
-    parser.add_argument("--output_dir", type=str, default="outputs/f3/run", help="Output directory for this run")
-    parser.add_argument("--split_npz", type=str, default="", help="Split file path (.npz). Default: <output_dir>/splits.npz")
-    parser.add_argument("--seed", type=int, default=SEED, help="Random seed")
-    parser.add_argument("--seeds", type=int, nargs="*", default=None, help="If set, train multiple seeds sequentially")
-    parser.add_argument("--epochs", type=int, default=EPOCHS)
-    parser.add_argument("--batch_size", type=int, default=BATCH_SIZE)
-    parser.add_argument("--num_workers", type=int, default=NUM_WORKERS)
-    parser.add_argument("--lr_enc", type=float, default=LR_ENC)
-    parser.add_argument("--lr_dec", type=float, default=LR_DEC)
-    parser.add_argument("--lr_lora", type=float, default=LR_LORA)
-    parser.add_argument("--sdp_fuse_at", type=int, default=SDP_FUSE_AT, choices=[4,8,16])
-    parser.add_argument("--p16_only", action="store_true", help="Ablation: only use P16 main head")
-    args = parser.parse_args()
-
-    # --- override globals (keep training logic unchanged) ---
-
-    EPOCHS = args.epochs
-    BATCH_SIZE = args.batch_size
-    NUM_WORKERS = args.num_workers
+def cli_main(argv=None):
+    global F3_IMAGE_NPY_PATH, F3_LABEL_NPY_PATH, F3_SPLIT_NPZ_PATH
+    global WEIGHTS_PATH, CHECKPOINT_DIR, LOG_DIR, RESUME_CHECKPOINT_PATH, DECODER_MODE, LINEAR_PROBE
+    global EPOCHS, BATCH_SIZE, NUM_WORKERS, LR_ENC, LR_DEC, LR_LORA, SDP_FUSE_AT, USE_P16_ONLY_MAIN
+    args = train_args("f3", ROOT, argv)
+    F3_IMAGE_NPY_PATH, F3_LABEL_NPY_PATH, F3_SPLIT_NPZ_PATH = args.image, args.label, args.split_npz
+    WEIGHTS_PATH, RESUME_CHECKPOINT_PATH = args.pretrained, args.resume
+    DECODER_MODE, LINEAR_PROBE = args.decoder, args.linear_probe
+    run_dir = args.output_dir / ("frozen_naive" if LINEAR_PROBE else DECODER_MODE)
+    CHECKPOINT_DIR, LOG_DIR = run_dir / "checkpoints", run_dir / "tb_logs"
+    EPOCHS, BATCH_SIZE, NUM_WORKERS = args.epochs, args.batch_size, args.num_workers
     LR_ENC, LR_DEC, LR_LORA = args.lr_enc, args.lr_dec, args.lr_lora
-    SDP_FUSE_AT = args.sdp_fuse_at
-    USE_P16_ONLY_MAIN = bool(args.p16_only)
-    DECODER_MODE = args.decoder
-    MODEL_NAME = MODEL_NAME  # keep default backbone name unless you edit here
+    SDP_FUSE_AT, USE_P16_ONLY_MAIN = args.sdp_fuse_at, args.p16_only
+    for seed in args.seeds:
+        main(seed=seed)
 
-    WEIGHTS_PATH = Path(args.pretrained)
-    F3_IMAGE_NPY_PATH = Path(args.image_npy)
-    F3_LABEL_NPY_PATH = Path(args.label_npy)
-
-    out = Path(args.output_dir)
-    CHECKPOINT_DIR = out / "checkpoints"
-    LOG_DIR = out / "tb_logs"
-    split_path = Path(args.split_npz) if args.split_npz else (out / "splits.npz")
-    F3_SPLIT_NPZ_PATH = split_path
-
-    seeds = args.seeds if args.seeds else [args.seed]
-    for s in seeds:
-        print("\n" + "=" * 80)
-        print(f"========= Start training with seed = {s} =========")
-        print("=" * 80 + "\n")
-        main(seed=s)
-        torch.cuda.empty_cache()
 
 if __name__ == "__main__":
     cli_main()

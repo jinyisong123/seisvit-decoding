@@ -1,9 +1,12 @@
-numpy
-torch
-torchvision
-tqdm
-opencv-python
-albumentations
-tensorboard
-peft
-dinov3 @ git+https://github.com/facebookresearch/dinov3.git
+numpy==2.2.6
+torch==2.8.0
+torchvision==0.23.0
+tqdm==4.67.1
+opencv-python-headless==4.12.0.88
+albumentations==2.0.8
+tensorboard==2.20.0
+peft==0.17.1
+transformers==4.56.1
+accelerate==1.10.1
+Pillow==11.3.0
+# The pinned DINOv3 source checkout is installed separately as described in README.md.

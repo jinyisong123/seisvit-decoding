@@ -2,7 +2,7 @@
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
-from torchvision import transforms
+from preprocessing import AmplitudeTransform
 from pathlib import Path
 import albumentations as A
 import random
@@ -139,6 +139,8 @@ def prepare_f3_dataloaders(
     assert abs(train_ratio + val_ratio - 1.0) < 1e-6, \
         f"这里只做 train/val 划分，train_ratio + val_ratio 应该为 1，目前是 {train_ratio + val_ratio}"
 
+    if split_npz_path is not None and not Path(split_npz_path).is_file():
+        raise FileNotFoundError(f"F3 fixed split file not found: {split_npz_path}")
     image_npy_path = Path(image_npy_path)
     label_npy_path = Path(label_npy_path)
     split_npz_path = Path(split_npz_path) if split_npz_path is not None else None
@@ -147,6 +149,8 @@ def prepare_f3_dataloaders(
     img = np.load(image_npy_path)  # 你给的: (X-inline, Y-crossline, Z-time)
     lbl = np.load(label_npy_path)
 
+    if img.shape != lbl.shape:
+        raise ValueError(f"F3 image and label shapes differ: {img.shape}, {lbl.shape}")
     if img.ndim != 3:
         raise ValueError(f"F3 seismic 期望是 3D 体, 实际 shape={img.shape}")
 
@@ -163,11 +167,10 @@ def prepare_f3_dataloaders(
     # ------------------------------------------------------
     # 3) 如果有 split 文件，优先复用固定划分
     # ------------------------------------------------------
-    if split_npz_path is not None and split_npz_path.exists():
-        d = np.load(split_npz_path, allow_pickle=True)
-        # 保存时我们会把 train/val 以 object 数组存进去，这里还原成 list[tuple]
-        train_slice_map = [tuple(x) for x in d["train"]]
-        val_slice_map   = [tuple(x) for x in d["val"]]
+    if split_npz_path is not None:
+        with np.load(split_npz_path, allow_pickle=True) as fixed:
+            train_slice_map = [tuple(x) for x in fixed["train"]]
+            val_slice_map = [tuple(x) for x in fixed["val"]]
         print(f"[F3] 已从 {split_npz_path} 载入固定 train/val 划分，跳过随机划分。")
     else:
         # --------------------------------------------------
@@ -228,19 +231,6 @@ def prepare_f3_dataloaders(
 
         print(f"[F3] 最终切片数: train={len(train_slice_map)}, val={len(val_slice_map)}")
 
-        # 4.1) ★ 新增：把这次划分固化到 split 文件，供后续复用
-        if split_npz_path is not None:
-            split_npz_path.parent.mkdir(parents=True, exist_ok=True)
-            np.savez(
-                split_npz_path,
-                train=np.array(train_slice_map, dtype=object),
-                val=np.array(val_slice_map, dtype=object),
-                block_size=np.array(block_size),
-                seed=np.array(seed),
-                use_orientations=np.array(use_orientations, dtype=object),
-            )
-            print(f"[F3] 本次随机划分已保存到 {split_npz_path}，之后将直接复用该划分。")
-
     # ------------------------------------------------------
     # 5) 幅度归一化 + Dataset/DataLoader（下面逻辑不变）
     # ------------------------------------------------------
@@ -248,15 +238,7 @@ def prepare_f3_dataloaders(
     train_max = float(image_volume.max())
     print(f"[F3] 振幅归一化: min={train_min:.1f}, max={train_max:.1f}")
 
-    min_max_scaler = transforms.Lambda(
-        lambda x: 2 * (x - train_min) / (train_max - train_min + 1e-8) - 1
-    )
-
-    common_torch_transform = transforms.Compose([
-        transforms.ToTensor(),                         # [H, W] -> [1, H, W]
-        min_max_scaler,                                # 振幅归一化到 [-1, 1]
-        transforms.Lambda(lambda x: x.repeat(3, 1, 1)) # 单道灰度复制到 3 通道
-    ])
+    common_torch_transform = AmplitudeTransform(train_min, train_max)
 
     train_album_transform = A.Compose([
         A.HorizontalFlip(p=0.5),
@@ -360,6 +342,8 @@ def build_f3_test_loader(
     img = np.load(image_npy_path)
     lbl = np.load(label_npy_path)
 
+    if img.shape != lbl.shape:
+        raise ValueError(f"F3 image and label shapes differ: {img.shape}, {lbl.shape}")
     if img.ndim != 3:
         raise ValueError(f"F3 seismic 期望是 3D 体, 实际 shape={img.shape}")
 
@@ -389,15 +373,7 @@ def build_f3_test_loader(
     vmax = float(image_volume.max())
     print(f"[F3-Test] 振幅归一化: min={vmin:.1f}, max={vmax:.1f}")
 
-    min_max_scaler = transforms.Lambda(
-        lambda x: 2 * (x - vmin) / (vmax - vmin + 1e-8) - 1
-    )
-
-    common_torch_transform = transforms.Compose([
-        transforms.ToTensor(),
-        min_max_scaler,
-        transforms.Lambda(lambda x: x.repeat(3, 1, 1))
-    ])
+    common_torch_transform = AmplitudeTransform(vmin, vmax)
 
     album_transform = A.Compose([])
 

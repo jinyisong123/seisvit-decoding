@@ -288,6 +288,22 @@ def build_baseline_model(num_classes: int, dinov3_model_name: str, weights_path:
     return model
 
 
+def build_flat_sum_p8_model(num_classes: int, dinov3_model_name: str, weights_path: str,
+                            out_ch: int = 256) -> nn.Module:
+    encoder_base = load_dinov3_from_local(dinov3_model_name, weights_path)
+
+    lora_config = LoraConfig(
+        r=8, lora_alpha=16, target_modules=["qkv"], lora_dropout=0.05, bias="none",
+    )
+    lora_encoder_base = get_peft_model(encoder_base, lora_config)
+    print("LoRA 应用完成。编码器可训练参数:")
+    lora_encoder_base.print_trainable_parameters()
+
+    encoder = Dinov3EncoderWithFeatures(lora_encoder_base)
+    model = SeismicFaciesModelSumP8(encoder, num_classes=num_classes, out_ch=out_ch, use_aux_head=True)
+    return model
+
+
 def build_mla_model(
     num_classes: int,
     dinov3_model_name: str,

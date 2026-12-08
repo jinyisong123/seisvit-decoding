@@ -23,3 +23,9 @@ __pycache__/
 .idea/
 .vscode/
 .DS_Store
+
+# Small attributed reproducibility example and its prediction.
+!examples/parihaka_id_slice.npy
+!examples/parihaka_reference.npy
+
+third_party/dinov3

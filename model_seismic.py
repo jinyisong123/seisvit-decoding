@@ -31,12 +31,10 @@ class Dinov3EncoderWithFeatures(nn.Module):
         H, W = x.shape[-2:]
 
         # 使用 reshape=True 直接获取图像格式的特征图，代码更简洁
-        all_features = self.encoder.get_intermediate_layers(x, n=max(self.feature_indices) + 1, reshape=True)
+        selected_features = self.encoder.get_intermediate_layers(x, n=self.feature_indices, reshape=True)
 
         output_features = []
-        for i, layer_idx in enumerate(self.feature_indices):
-            # 从返回的列表中，根据索引选择我们需要的特征图
-            feat = all_features[layer_idx]  # 形状已经是 (B, C, H_patch, W_patch)
+        for i, feat in enumerate(selected_features):
 
             # 为了应用 LayerNorm，我们需要先将形状变回 (B, N, C)
             B, C, Hp, Wp = feat.shape
@@ -435,6 +433,54 @@ class ClassicMLADecoder(nn.Module):
         }
 
 
+class SumP8Decoder(nn.Module):
+    """
+    Ablation (PS / no-refine):
+      f5,f11,f17,f23 -> 1x1 proj (all @1/16) -> PixelShuffle up to 1/8 -> avg-sum -> head
+      Aux: still on deepest @1/16 to keep training pipeline consistent.
+    """
+    def __init__(self, encoder_dims, out_ch: int = 256, num_classes: int = 6, use_aux_head: bool = True):
+        super().__init__()
+        assert len(encoder_dims) == 4
+        self.use_aux_head = use_aux_head
+
+        self.proj_layers = nn.ModuleList([
+            nn.Sequential(
+                nn.Conv2d(c_in, out_ch, kernel_size=1, bias=False),
+                GN(out_ch),
+                nn.GELU()
+            ) for c_in in encoder_dims
+        ])
+
+        # 用PixelShuffle 上采样模块（1/16 -> 1/8）
+        self.up16_to_8 = UpProject(out_ch, scale=2)
+
+        self.head_main = nn.Conv2d(out_ch, num_classes, kernel_size=1)  # @1/8
+        self.head_aux = nn.Conv2d(out_ch, num_classes, kernel_size=1) if use_aux_head else None  # @1/16
+
+    def forward(self, feats: List[torch.Tensor], out_size: Optional[Tuple[int, int]] = None) -> dict:
+        assert len(feats) == 4
+
+        proj16 = [proj(f) for f, proj in zip(feats, self.proj_layers)]  # (B,out_ch,H/16,W/16)
+
+        aux_logits = None
+        if self.use_aux_head and (self.head_aux is not None):
+            aux_logits = self.head_aux(proj16[-1])
+
+        # 3) 用 PixelShuffle 上采样至 1/8
+        proj8 = [self.up16_to_8(p) for p in proj16]  # (B,out_ch,H/8,W/8)
+        fused = torch.stack(proj8, dim=0).mean(dim=0)
+
+        # 4) main head @1/8 -> full res
+        logits_low = self.head_main(fused)  # (B,K,H/8,W/8)
+        if out_size is not None:
+            logits = F.interpolate(logits_low, size=out_size, mode="bilinear", align_corners=False)
+        else:
+            logits = logits_low
+
+        return {"main": logits, "aux": aux_logits}
+
+
 # ----------------------------
 # 真金字塔解码头：P16（深） -> 上采样到 P8 + 浅层升到 P8，融合&细化；附带 Aux 头
 # ----------------------------
@@ -571,6 +617,7 @@ class SeismicFaciesModelNaive(nn.Module):
         self.encoder = encoder
         in_ch = self.encoder.feature_dims[-1]   # 这里是 1024
         self.head = nn.Conv2d(in_ch, num_classes, kernel_size=1)
+        self._adapter_trainable = {name for name, p in encoder.named_parameters() if p.requires_grad}
         self.set_freeze_encoder(freeze_encoder)
 
     @torch.no_grad()
@@ -580,11 +627,16 @@ class SeismicFaciesModelNaive(nn.Module):
 
     def set_freeze_encoder(self, flag: bool = True):
         self.freeze_encoder = flag
-        # 冻结参数 + 关掉 Dropout/DropPath 随机性
-        for p in self.encoder.parameters():
-            p.requires_grad = (not flag)
-        if flag:
+        for name, parameter in self.encoder.named_parameters():
+            parameter.requires_grad_(not flag and name in self._adapter_trainable)
+        self.encoder.train(self.training and not flag)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.freeze_encoder:
             self.encoder.eval()
+        return self
+
     def forward(self, x: torch.Tensor):
         H, W = x.shape[-2:]
         # —— Linear Probe 时不建图跑 encoder，省显存/算力
@@ -622,6 +674,25 @@ class SeismicFaciesModelSegFormer(nn.Module):
         feats = self.encoder(x)                # [f5,f11,f17,f23] @ 1/16
         out = self.decoder(feats, H, W)        # dict: {"main","aux"}
         return out
+
+
+class SeismicFaciesModelSumP8(nn.Module):
+    def __init__(self, encoder: Dinov3EncoderWithFeatures, num_classes: int,
+                 out_ch: int = 256, use_aux_head: bool = True):
+        super().__init__()
+        self.encoder = encoder
+        self.decoder = SumP8Decoder(
+            encoder_dims=self.encoder.feature_dims,
+            out_ch=out_ch,
+            num_classes=num_classes,
+            use_aux_head=use_aux_head,
+        )
+
+    def forward(self, x: torch.Tensor):
+        H, W = x.shape[-2:]
+        feats = self.encoder(x)  # [f5,f11,f17,f23] @1/16
+        return self.decoder(feats, out_size=(H, W))
+
 
 class SeismicFaciesModelBaseline(nn.Module):
     """
